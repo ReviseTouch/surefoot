@@ -170,18 +170,27 @@ mod tests {
         }
         paths.push("/nowhere/z".into());
         paths.push("/nowhere/y".into());
-        let mut list: Vec<usize> = (0..paths.len()).collect();
-        arrange(Order::Physical, &mut list, |&i| paths[i].as_path());
-        // Every real file before the two that cannot be placed, and those by path.
-        assert_eq!(&list[3..], &[4, 3]);
-        let mut real = list[..3].to_vec();
-        real.sort();
-        assert_eq!(real, [0, 1, 2]);
+        // Where the temporary directory is — `/tmp`, `/var/folders`, a home —
+        // decides how its files sort beside `/nowhere`: compared by path, not
+        // by a list written here.
+        let mut sorted = paths.clone();
+        sorted.sort();
         let mut by_path = paths.clone();
         arrange(Order::Path, &mut by_path, |p: &PathBuf| p.clone());
-        assert_eq!(
-            by_path[3..],
-            [PathBuf::from("/nowhere/y"), "/nowhere/z".into()]
-        );
+        assert_eq!(by_path, sorted);
+
+        let mut list: Vec<usize> = (0..paths.len()).collect();
+        arrange(Order::Physical, &mut list, |&i| paths[i].as_path());
+        let placed: Vec<&PathBuf> = list.iter().map(|&i| &paths[i]).collect();
+        if cfg!(target_os = "linux") {
+            // Every real file before the two that cannot be placed, and those by path.
+            assert_eq!(&list[3..], &[4, 3]);
+            let mut real = list[..3].to_vec();
+            real.sort();
+            assert_eq!(real, [0, 1, 2]);
+        } else {
+            // Nothing placed off Linux: all by path.
+            assert_eq!(placed, sorted.iter().collect::<Vec<_>>());
+        }
     }
 }
