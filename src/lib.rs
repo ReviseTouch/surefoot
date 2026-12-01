@@ -29,10 +29,20 @@
 //! process is an administrator, which is seconds where a walk is minutes.
 //!
 //! Every automatic decision has a setting that overrides it.
+//!
+//! The same questions asked for reading what is *in* the files a walk found:
+//! how many readers a disk is worth ([`Medium::readers`],
+//! [`probe::readers_cap`]), whether a FUSE mount would download what is read
+//! ([`probe::fetched`]), whether a disk that says it spins really does
+//! ([`settle`]), in what order a spinning disk's files are read ([`order`]),
+//! and NTFS's own structures read from bytes ([`ntfs`]).
 
 pub mod mft;
+pub mod ntfs;
+pub mod order;
 mod pace;
 pub mod probe;
+pub mod settle;
 mod walk;
 
 pub use probe::{FsTraits, Medium, Probe};

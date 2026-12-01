@@ -75,6 +75,23 @@ impl Medium {
         }
     }
 
+    /// How many threads reading file contents this medium is worth: not a
+    /// walk's, which reads directories. Measured for Scour's content search
+    /// (24 November 2026): a spinning disk reads fastest alone; a solid one
+    /// keeps gaining past eight — cold NVMe, 30,690 files: 1.72 s at eight,
+    /// 1.25 at twelve, 1.05 at sixteen — so half the cores, up to sixteen, the
+    /// other half left to whoever is at the desk. A network share is round
+    /// trips, so wide: eight, not yet measured; a disk nobody can name, four.
+    /// Within what the filesystem bears: [`readers_cap`].
+    pub fn readers(self, cores: usize) -> usize {
+        match self {
+            Medium::Spinning => 1,
+            Medium::Network => 8,
+            Medium::Unknown => 4,
+            Medium::Solid | Medium::Memory => (cores / 2).clamp(2, 16),
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Medium::Solid => "solid-state",
@@ -126,6 +143,24 @@ pub fn medium_of(path: &Path) -> Medium {
     return macos::medium_of(path);
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     return fallback::medium_of(path);
+}
+
+/// The most readers of file contents a filesystem bears, whatever its disk
+/// does, by the name [`filesystem_of`] gives: a FUSE driver (`ntfs-3g`,
+/// sshfs, rclone) serves every reader through one process, and ZFS reads
+/// ahead on its own. The design's numbers, not yet measured.
+pub fn readers_cap(filesystem: &str) -> Option<usize> {
+    let fs = filesystem.to_ascii_lowercase();
+    (fs == "fuseblk" || fs == "fuse" || fs.starts_with("fuse.") || fs == "zfs").then_some(4)
+}
+
+/// A filesystem a driver in user space serves from somewhere else: rclone,
+/// a Google Drive or GNOME online-accounts mount, sshfs. Reading a file there
+/// downloads it, and nothing in the file says so. `fuseblk` is a FUSE driver
+/// over a local disk — ntfs-3g, exfat-fuse — and is not one.
+pub fn fetched(filesystem: &str) -> bool {
+    let fs = filesystem.to_ascii_lowercase();
+    fs != "fuseblk" && (fs.contains("fuse") || fs.contains("winfsp") || fs.contains("dokan"))
 }
 
 /// The physical disk under `path`, as a name two paths share exactly when they
@@ -701,5 +736,36 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn a_real_directory_names_its_filesystem() {
         assert!(filesystem_of(&std::env::temp_dir()).is_some());
+    }
+
+    #[test]
+    fn readers_of_contents_follow_the_medium_within_the_filesystem() {
+        assert_eq!(Medium::Spinning.readers(20), 1);
+        assert_eq!(Medium::Unknown.readers(20), 4);
+        assert_eq!(Medium::Solid.readers(20), 10);
+        assert_eq!(Medium::Solid.readers(64), 16);
+        assert_eq!(Medium::Solid.readers(2), 2);
+        for fs in ["fuseblk", "fuse.sshfs", "zfs", "FUSE"] {
+            assert_eq!(readers_cap(fs), Some(4), "{fs}");
+        }
+        assert_eq!(readers_cap("btrfs"), None);
+        assert_eq!(readers_cap("ntfs3"), None);
+    }
+
+    #[test]
+    fn what_a_driver_fetches_from_elsewhere_is_told_from_a_local_disk() {
+        for fs in [
+            "fuse.rclone",
+            "fuse.sshfs",
+            "fuse.gvfsd-fuse",
+            "fuse",
+            "macfuse",
+            "FUSE-rclone",
+        ] {
+            assert!(fetched(fs), "{fs}");
+        }
+        for fs in ["fuseblk", "ntfs3", "btrfs", "nfs", "cifs", "NTFS"] {
+            assert!(!fetched(fs), "{fs}");
+        }
     }
 }

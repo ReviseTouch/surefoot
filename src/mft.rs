@@ -44,21 +44,19 @@ use std::io;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+use crate::ntfs::{self, ROOT, fixup, u16_at, u32_at, u64_at};
+
 /// A volume, read at offsets. Offsets and lengths are sector multiples: a raw
 /// volume handle refuses anything else.
 pub trait ReadAt {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()>;
 }
 
-/// The record of the volume's root directory.
-const ROOT: u64 = 5;
 /// Records below this are the filesystem's own (`$MFT`, `$Bitmap`, …); no
 /// directory listing shows them.
 const RESERVED: u64 = 24;
 /// How much is read at a time.
 const CHUNK: usize = 1 << 20;
-/// `fixup` strides: NTFS protects every 512 bytes, whatever the sector size.
-const STRIDE: usize = 512;
 
 const ATTR_STANDARD: u32 = 0x10;
 const ATTR_FILE_NAME: u32 = 0x30;
@@ -105,66 +103,6 @@ pub(crate) fn geometry(volume: &impl ReadAt) -> io::Result<Geometry> {
     })
 }
 
-/// Undo the update sequence: the last two bytes of every 512 are kept in the
-/// array at `usa_off` and replaced by a check value. False for a torn record.
-pub(crate) fn fixup(rec: &mut [u8]) -> bool {
-    if rec.len() < 48 {
-        return false;
-    }
-    let off = u16::from_le_bytes([rec[4], rec[5]]) as usize;
-    let count = u16::from_le_bytes([rec[6], rec[7]]) as usize;
-    if count == 0 || off + count * 2 > rec.len() || (count - 1) * STRIDE > rec.len() {
-        return false;
-    }
-    let check = [rec[off], rec[off + 1]];
-    for i in 1..count {
-        let end = i * STRIDE - 2;
-        if rec[end..end + 2] != check {
-            return false;
-        }
-        let saved = [rec[off + i * 2], rec[off + i * 2 + 1]];
-        rec[end..end + 2].copy_from_slice(&saved);
-    }
-    true
-}
-
-/// A non-resident attribute's extents: `(first cluster, clusters)`, `None`
-/// for a sparse stretch.
-pub(crate) fn runs(mut data: &[u8]) -> Vec<(Option<u64>, u64)> {
-    let mut out = Vec::new();
-    let mut lcn: i64 = 0;
-    while let Some(&head) = data.first() {
-        if head == 0 {
-            break;
-        }
-        let (len_n, off_n) = ((head & 0x0F) as usize, (head >> 4) as usize);
-        if len_n == 0 || len_n > 8 || off_n > 8 || data.len() < 1 + len_n + off_n {
-            break;
-        }
-        let mut len = 0u64;
-        for (i, b) in data[1..1 + len_n].iter().enumerate() {
-            len |= (*b as u64) << (8 * i);
-        }
-        let start = if off_n == 0 {
-            None
-        } else {
-            let raw = &data[1 + len_n..1 + len_n + off_n];
-            let mut delta = 0i64;
-            for (i, b) in raw.iter().enumerate() {
-                delta |= (*b as i64) << (8 * i);
-            }
-            // Sign-extend from the top byte given.
-            let shift = 64 - 8 * off_n as u32;
-            delta = (delta << shift) >> shift;
-            lcn += delta;
-            Some(lcn as u64)
-        };
-        out.push((start, len));
-        data = &data[1 + len_n + off_n..];
-    }
-    out
-}
-
 /// One record, read: what a file's row needs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Parsed {
@@ -204,16 +142,6 @@ impl Parsed {
 fn unix(filetime: i64) -> i64 {
     // 100 ns ticks since 1601 to seconds since 1970.
     (filetime - 116_444_736_000_000_000).div_euclid(10_000_000)
-}
-
-fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
-}
-fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
-}
-fn u64_at(b: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
 }
 
 /// A record already through [`fixup`]. None for one that is not a record.
@@ -306,35 +234,52 @@ pub(crate) fn parse(rec: &[u8]) -> Option<Parsed> {
     Some(p)
 }
 
-/// The `$MFT`'s own extents and length, from its record — the first one.
+/// The `$MFT`'s own extents, `(byte offset, bytes)`, and its length: from
+/// its record — the first one — and, when it is in so many pieces that the
+/// record holds an attribute list, from the records that list names. A large
+/// system disk's MFT is like that; read from the first record alone, it was
+/// refused and walked.
 fn mft_extents(volume: &impl ReadAt, g: &Geometry) -> io::Result<(Vec<(u64, u64)>, u64)> {
     let mut first = vec![0u8; g.record.max(4096)];
     volume.read_at(&mut first, g.mft_at)?;
-    let rec = &mut first[..g.record];
-    if !fixup(rec) {
-        return Err(io::Error::other("the MFT's own record is torn"));
+    let mut zero = first[..g.record].to_vec();
+    let mut record = |n: u64, known: &[ntfs::Run]| read_record(volume, g, n, known);
+    let runs = ntfs::mft_runs(&mut zero, &mut record)
+        .ok_or_else(|| io::Error::other("the MFT's own places could not be followed"))?;
+    // `mft_runs` has put the update sequence back.
+    let size = mft_size(&zero).ok_or_else(|| io::Error::other("the MFT has no data"))?;
+    let extents = runs
+        .into_iter()
+        .map(|(_, lcn, n)| (lcn * g.cluster, n * g.cluster))
+        .collect();
+    Ok((extents, size))
+}
+
+/// The MFT's length, from its first `$DATA` piece, which says it.
+fn mft_size(zero: &[u8]) -> Option<u64> {
+    ntfs::attributes(zero)?.into_iter().find_map(|a| {
+        let first = u32_at(a, 0)? == ATTR_DATA && a[8] != 0 && a[9] == 0 && u64_at(a, 16)? == 0;
+        first.then(|| u64_at(a, 48)).flatten()
+    })
+}
+
+/// Record `n` of the MFT, found by the runs known so far: read by whole
+/// clusters, which is what a raw volume handle accepts.
+fn read_record(volume: &impl ReadAt, g: &Geometry, n: u64, known: &[ntfs::Run]) -> Option<Vec<u8>> {
+    let at = n * g.record as u64;
+    let (first, last) = (at / g.cluster, (at + g.record as u64 - 1) / g.cluster);
+    let c = g.cluster as usize;
+    let mut buf = vec![0u8; (last - first + 1) as usize * c];
+    for (k, vcn) in (first..=last).enumerate() {
+        let &(v, lcn, _) = known
+            .iter()
+            .find(|&&(v, _, len)| v <= vcn && vcn < v + len)?;
+        volume
+            .read_at(&mut buf[k * c..(k + 1) * c], (lcn + vcn - v) * g.cluster)
+            .ok()?;
     }
-    let used = (u32_at(rec, 24).unwrap_or(0) as usize).min(rec.len());
-    let mut at = u16_at(rec, 20).unwrap_or(0) as usize;
-    while at + 16 <= used {
-        let kind = u32_at(rec, at).unwrap_or(ATTR_END);
-        let len = u32_at(rec, at + 4).unwrap_or(0) as usize;
-        if kind == ATTR_END || len < 16 || at + len > used {
-            break;
-        }
-        let attr = &rec[at..at + len];
-        if kind == ATTR_DATA && attr[8] != 0 && attr[9] == 0 {
-            let size = u64_at(attr, 48).unwrap_or(0);
-            let off = u16_at(attr, 32).unwrap_or(0) as usize;
-            let extents = runs(attr.get(off..).unwrap_or(&[]))
-                .into_iter()
-                .filter_map(|(lcn, n)| lcn.map(|l| (l * g.cluster, n * g.cluster)))
-                .collect();
-            return Ok((extents, size));
-        }
-        at += len;
-    }
-    Err(io::Error::other("the MFT has no data"))
+    let within = (at - first * g.cluster) as usize;
+    Some(buf[within..within + g.record].to_vec())
 }
 
 /// Every record of the volume, in order, handed to `each` as
@@ -757,6 +702,8 @@ mod tests {
 
     const RECORD: usize = 1024;
     const CLUSTER: u64 = 4096;
+    /// `fixup` strides: NTFS protects every 512 bytes, whatever the sector size.
+    const STRIDE: usize = 512;
 
     fn ft(unix: i64) -> u64 {
         (unix * 10_000_000 + 116_444_736_000_000_000) as u64
@@ -849,29 +796,34 @@ mod tests {
         volume_listing(records, true)
     }
 
+    /// Clusters an extent of the test MFT holds: 32 records.
+    const HALF: u64 = 32 / (CLUSTER / RECORD as u64);
+
     /// The same volume, its run list naming the second extent or not: without
-    /// it, as when the list spills into an extension record, the records end
-    /// before the `$MFT`'s size says they do.
+    /// it the records end before the `$MFT`'s size says they do.
     fn volume_listing(records: &[(u64, Vec<u8>)], both: bool) -> Vec<u8> {
-        let count = 64u64;
-        // Records 0..32 at cluster 16, 32..64 at cluster 40.
-        let per_cluster = CLUSTER / RECORD as u64;
-        let half = 32 / per_cluster;
-        let mut runs = vec![0x11, half as u8, 16];
+        let mut runs = vec![0x11, HALF as u8, 16];
         if both {
-            runs.extend([0x11, half as u8, 24]); // +24 from 16 → 40
+            runs.extend([0x11, HALF as u8, 24]); // +24 from 16 → 40
         }
         runs.push(0);
-        let mut mft = vec![0u8; (count as usize) * RECORD];
-        let mut zero = record(
+        let zero = record(
             IN_USE,
             0,
             &[
                 standard(0, 0),
                 file_name(ROOT, "$MFT", 3),
-                nonresident_data(count * RECORD as u64, &runs),
+                nonresident_data(64 * RECORD as u64, &runs),
             ],
         );
+        image(zero, records)
+    }
+
+    /// A boot sector and an MFT of 64 records, `zero` the first: records
+    /// 0..32 at cluster 16, 32..64 at cluster 40.
+    fn image(mut zero: Vec<u8>, records: &[(u64, Vec<u8>)]) -> Vec<u8> {
+        let count = 64u64;
+        let mut mft = vec![0u8; (count as usize) * RECORD];
         mft[..RECORD].swap_with_slice(&mut zero);
         for (n, r) in records {
             let at = *n as usize * RECORD;
@@ -1140,10 +1092,42 @@ mod tests {
     }
 
     #[test]
-    fn run_lists_decode_with_signed_offsets_and_sparse_stretches() {
-        // 4 clusters at 100, 2 sparse, 3 at 100 - 20 = 80.
-        let data = [0x21, 4, 100, 0, 0x01, 2, 0x11, 3, 0xEC, 0];
-        assert_eq!(runs(&data), vec![(Some(100), 4), (None, 2), (Some(80), 3)]);
+    fn an_mft_whose_places_spill_into_another_record_is_read_whole() {
+        let t = 1_700_000_000;
+        // Record 0 names the first extent, and a list naming record 3 for the rest.
+        let mut entry = vec![0u8; 0x20];
+        entry[0..4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+        entry[4..6].copy_from_slice(&0x20u16.to_le_bytes());
+        entry[0x08..0x10].copy_from_slice(&HALF.to_le_bytes());
+        entry[0x10..0x18].copy_from_slice(&(3u64 | 1 << 48).to_le_bytes());
+        let zero = record(
+            IN_USE,
+            0,
+            &[
+                standard(0, 0),
+                attr(0x20, "", &entry),
+                file_name(ROOT, "$MFT", 3),
+                nonresident_data(64 * RECORD as u64, &[0x11, HALF as u8, 16, 0]),
+            ],
+        );
+        // Record 3: the second extent, at cluster 40, from where the first ends.
+        let mut rest = nonresident_data(64 * RECORD as u64, &[0x11, HALF as u8, 40, 0]);
+        rest[16..24].copy_from_slice(&HALF.to_le_bytes());
+        let recs = [
+            (3, record(IN_USE, 0, &[rest])),
+            (
+                ROOT,
+                record(DIR, 0, &[standard(t, 0), file_name(ROOT, ".", 3)]),
+            ),
+            // In the second extent: listed only if the spill was followed.
+            (
+                40,
+                record(IN_USE, 0, &[standard(t, 0), file_name(ROOT, "late.txt", 1)]),
+            ),
+        ];
+        let (got, _) = rows(&image(zero, &recs), Rows::default());
+        let paths: Vec<&str> = got.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(paths, ["C:/", "C:/late.txt"]);
     }
 
     #[test]

@@ -45,7 +45,16 @@ eprintln!("{} girdi, iş parçacıkları {:?}", report.seen, report.threads);
 - **NTFS'i tablosundan okur.** `surefoot::mft` bir birimi dizin dizin
   listelemek yerine ana dosya tablosunu baştan sona okur ve bir yürüyüşün
   vereceği satırların aynısını verir. Yönetici ister; `mft::open` yönetici
-  olunmadığını söyler, çağıran da yürür.
+  olunmadığını söyler, çağıran da yürür. Kendi parça listesi başka bir kayda
+  taşacak kadar parçalı bir tablo da oradan izlenir.
+- **Bulunanı okumaya yardım eder.** Dosyaların içeriğini sonra okuyan program
+  için: `Medium::readers` ve `probe::readers_cap` bir diskin ve dosya
+  sisteminin kaç okuyucu kaldırdığını söyler; `probe::fetched` bir FUSE
+  bağlamasının okunanı indireceğini söyler; `settle::spins` birkaç soğuk
+  okumayı ölçer, çünkü USB köprüsü arkasındaki flaşı dönüyor diye bildirir;
+  `order` dönen diskin dosyalarını plakta durdukları sıraya koyar (`FIEMAP`,
+  Linux); `ntfs` NTFS'in kendi yapılarını — bir dosyanın kaydı ve verisinin
+  yeri, `$Secure`'un tanımlayıcıları, değişim günlüğü — baytlardan okur.
 - **Her karar ezilebilir.** `Threads::Fixed(n)`, `.medium(…)`, `.priority(…)`,
   `.batch(…)`, `.queue(…)`.
 
@@ -70,7 +79,7 @@ ne kadar hızlı olduğunu değil.
 
 ## Durum
 
-0.1, [Scour](https://github.com/ReviseTouch/Scour) tarafından kullanılıyor. API
+0.2, [Scour](https://github.com/ReviseTouch/Scour) tarafından kullanılıyor. API
 değişebilir.
 
 - `Threads::Auto`, tüketicinin diskten yavaş olduğu yerde henüz kazanç
@@ -81,9 +90,11 @@ değişebilir.
   onlara yol vermek `Priority::Background`'ın işidir ve yalnız Linux'ta vardır.
 - macOS taşınabilir yolu kullanır. `getattrlistbulk` henüz kullanılmıyor.
 - `mft` yalnız bütün bir birimi okur; satırlar dizin dizin değil kayıt
-  sırasıyla gelir. `$MFT`'nin parça listesi bir uzantı kaydına taşmışsa onu
-  izlemez: o kadar parçalı bir tabloda okuma, bir kısmını vermek yerine hata
-  verir.
+  sırasıyla gelir. Parçaları birbirine bağlanmayan bir tabloda okuma, bir
+  kısmını vermek yerine hata verir.
+- İçerik tarafının sayıları Scour'un tek makinedeki disklerde ölçtükleridir:
+  5.400 devirli disk, NVMe, USB bellek ve kart. `readers_cap` ile ağın
+  okuyucu sayısı tasarımın sayılarıdır, henüz ölçülmedi.
 
 ## Lisans
 

@@ -44,7 +44,16 @@ eprintln!("{} entries, threads {:?}", report.seen, report.threads);
 - **Reads NTFS from its table.** `surefoot::mft` reads a volume's master file
   table end to end instead of listing it directory by directory, and hands
   over the same rows a walk would. It needs an administrator; `mft::open` says
-  when it is not one, and the caller walks instead.
+  when it is not one, and the caller walks instead. A table so fragmented
+  that its own run list spills into another record is followed there.
+- **Helps read what was found.** For a program that reads the files' contents
+  afterwards: `Medium::readers` and `probe::readers_cap` say how many readers
+  a disk and its filesystem bear; `probe::fetched` says when a FUSE mount
+  would download what is read; `settle::spins` times a few cold reads, because
+  a USB bridge calls flash behind it spinning; `order` puts a spinning disk's
+  files in the order they lie on the platter (`FIEMAP`, Linux); `ntfs` reads
+  NTFS's own structures — a file's record and where its data is, `$Secure`'s
+  descriptors, the change journal — from bytes.
 - **Every decision can be overridden.** `Threads::Fixed(n)`, `.medium(…)`,
   `.priority(…)`, `.batch(…)`, `.queue(…)`.
 
@@ -100,7 +109,7 @@ not how fast.
 
 ## Status
 
-0.1, used by [Scour](https://github.com/ReviseTouch/Scour). The API may change.
+0.2, used by [Scour](https://github.com/ReviseTouch/Scour). The API may change.
 
 - `Threads::Auto` is not yet a win where the consumer is slower than the
   disk. Inside Scour, whose indexer is the limit, it lost to a fixed two
@@ -111,9 +120,11 @@ not how fast.
   implemented on Linux only.
 - macOS uses the portable path. `getattrlistbulk` is not used yet.
 - `mft` reads a whole volume only, and its rows come in record order, not
-  directory by directory. It does not follow `$MFT`'s run list into an
-  extension record: a table that fragmented fails the read rather than return
-  part of it.
+  directory by directory. A table whose places do not join up fails the read
+  rather than return part of it.
+- The content side's numbers were measured by Scour on one machine's disks: a
+  5,400 rpm disk, an NVMe, a USB stick and a card. `readers_cap` and the
+  network's readers are the design's, not yet measured.
 
 ## Licence
 
